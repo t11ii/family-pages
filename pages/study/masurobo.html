@@ -530,14 +530,72 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
       }
     }
   }
+  var kanjiDigits = "\u3007\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D\u4E03\u516B\u4E5D";
+  var digitsOnly = /^[\d〇零一二三四五六七八九]+$/u;
+  var groupedDigits = /^\d{1,3}(?:,\d{3})+$/u;
+  var kanjiPlaceValue = /^([一二三四五六七八九]?千)?([一二三四五六七八九]?百)?([一二三四五六七八九]?十)?([一二三四五六七八九])?$/u;
+  var formsByAnswer = Array.from({ length: 101 }, (_, answer) => [String(answer)]);
+  for (const [word, answer] of spelling) formsByAnswer[answer].push(word);
+  function normalizeSpokenNumber(raw) {
+    return raw.normalize("NFKC").trim().replace(/[。．.!！?？、,]+$/u, "").replace(/\s*(?:です|だよ)$/u, "").trim().replace(/[ァ-ヶ]/gu, (character) => String.fromCharCode(character.charCodeAt(0) - 96)).replace(/きゅー/gu, "\u304D\u3085\u3046").replace(/じゅー/gu, "\u3058\u3085\u3046");
+  }
   function parseNumber(raw) {
-    const value = raw.normalize("NFKC").trim().replace(/[。．.!！?？、,]+$/u, "").replace(/\s*(?:です|だよ)$/u, "").trim().replace(/[ァ-ヶ]/gu, (character) => String.fromCharCode(character.charCodeAt(0) - 96)).replace(/きゅー/gu, "\u304D\u3085\u3046").replace(/じゅー/gu, "\u3058\u3085\u3046");
+    const value = normalizeSpokenNumber(raw);
     if (/^\d{1,3}$/u.test(value)) return Number(value);
-    const kanjiDigits = "\u3007\u4E00\u4E8C\u4E09\u56DB\u4E94\u516D\u4E03\u516B\u4E5D";
     if (/^[〇零一二三四五六七八九]{2,3}$/u.test(value)) {
       return Number(Array.from(value, (character) => character === "\u96F6" ? 0 : kanjiDigits.indexOf(character)).join(""));
     }
     return spelling.get(value) ?? null;
+  }
+  function batchSize(round2, transcript) {
+    const text = normalizeSpokenNumber(transcript);
+    const remaining = round2.board.questions.slice(round2.index);
+    if (!text || remaining.length < 2) return 0;
+    let joinedDigits;
+    if (groupedDigits.test(text)) {
+      joinedDigits = text.replace(/,/gu, "");
+    } else if (digitsOnly.test(text)) {
+      joinedDigits = text.replace(/[〇零一二三四五六七八九]/gu, (digit) => digit === "\u96F6" ? "0" : String(kanjiDigits.indexOf(digit)));
+    } else {
+      const parts = text.split(/[\s、,。・/]+/u);
+      if (parts.length > 1) {
+        const values = parts.map(parseNumber);
+        if (values.every((value, index) => value === remaining[index]?.answer)) return values.length;
+        if (!values.every((value) => value !== null && value < 10)) return 0;
+        joinedDigits = values.join("");
+      } else if (/[千百]/u.test(text)) {
+        const places = kanjiPlaceValue.exec(text);
+        if (places) {
+          joinedDigits = places.slice(1).map((place, index) => {
+            if (!place) return "0";
+            return index < 3 && place.length === 1 ? "1" : String(kanjiDigits.indexOf(place[0]));
+          }).join("").replace(/^0+/u, "");
+        }
+      }
+    }
+    const joined = joinedDigits ?? text;
+    let positions = /* @__PURE__ */ new Set([0]);
+    for (const [index, question] of remaining.entries()) {
+      const next = /* @__PURE__ */ new Set();
+      const forms = joinedDigits === void 0 ? formsByAnswer[question.answer] : [String(question.answer)];
+      for (const position of positions) {
+        for (const form of forms) {
+          if (joined.startsWith(form, position)) next.add(position + form.length);
+        }
+      }
+      if (next.has(joined.length)) return index + 1;
+      if (next.size === 0) return 0;
+      positions = next;
+    }
+    return 0;
+  }
+  function recordVoiceBatch(round2, transcript) {
+    const count = batchSize(round2, transcript);
+    if (count < 2) return 0;
+    for (let index = 0; index < count; index += 1) {
+      recordAnswer(round2, round2.board.questions[round2.index].answer, "voice");
+    }
+    return count;
   }
   function createRound(board2, mode) {
     return { board: board2, mode, index: 0, firstTry: 0, mistakes: /* @__PURE__ */ new Map(), hasAnswered: false, outcomes: [] };
@@ -868,6 +926,10 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
   function couldBeNumberPrefix(number) {
     return number > 0 && (number < 10 || number % 10 === 0);
   }
+  function continuousResultKey(transcript, number) {
+    const joined = transcript.normalize("NFKC").replace(/[\s,、。・/]+/gu, "");
+    return /^\d+$/u.test(joined) ? joined : String(number ?? joined);
+  }
   var errorMessages = {
     "not-allowed": "\u30DE\u30A4\u30AF\u304C\u4F7F\u3048\u306A\u3044\u3088\u3002Chrome\u306E\u30DE\u30A4\u30AF\u8A2D\u5B9A\u3092\u78BA\u8A8D\u3059\u308B\u304B\u3001\u30C6\u30F3\u30AD\u30FC\u3067\u3064\u3065\u3051\u3088\u3046\u3002",
     "service-not-allowed": "\u97F3\u58F0\u8A8D\u8B58\u304C\u4F7F\u3048\u306A\u3044\u3088\u3002\u30C6\u30F3\u30AD\u30FC\u3067\u3064\u3065\u3051\u3089\u308C\u308B\u3088\u3002",
@@ -911,7 +973,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
       let heard = false;
       let nextFinalIndex = 0;
       let pending;
-      let lastNumber;
+      let lastResultKey;
       let lastDelivery;
       let speechEnded = false;
       let interim = "";
@@ -923,8 +985,8 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
         misses = 0;
         onAnswer(transcript);
       }
-      function deliverContinuous(transcript) {
-        lastNumber = parseNumber(transcript);
+      function deliverContinuous(transcript, key) {
+        lastResultKey = key;
         lastDelivery = Date.now();
         deliver(transcript);
       }
@@ -939,16 +1001,17 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
         if (!transcripts.length) return;
         const transcript = transcripts.join(" / ");
         const answer = parseNumber(transcript);
-        const repeated = answer !== null && answer === lastNumber;
+        const key = continuousResultKey(transcript, answer);
+        const repeated = key === lastResultKey;
         if (repeated && Date.now() - lastDelivery < rapidRepeatWindow) return;
         if (android && (repeated || couldBeNumberPrefix(answer))) {
-          pending = { transcript, repeated };
+          pending = { transcript, key, repeated };
           clearTimeout(interimTimer);
           interimTimer = setTimeout(() => {
-            if (current === session && !restarting) deliverContinuous(transcript);
+            if (current === session && !restarting) deliverContinuous(transcript, key);
           }, rapidRepeatWindow);
         } else {
-          deliverContinuous(transcript);
+          deliverContinuous(transcript, key);
         }
       }
       function checkInterim() {
@@ -1009,7 +1072,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
           retryTimer = setTimeout(listen, 0);
           return;
         }
-        if (pending && !pending.repeated) deliverContinuous(pending.transcript);
+        if (pending && !pending.repeated) deliverContinuous(pending.transcript, pending.key);
         if (!wanted) return;
         if (!heard) misses += 1;
         if (misses >= 3) {
@@ -1055,6 +1118,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
   var savedRounds = /* @__PURE__ */ new Map();
   var voicePanel = $("#voice-panel");
   var micButton = $("#mic-button");
+  var continuousVoice = $("#continuous-voice");
   var keypadValue = $("#keypad-value");
   var timer = $("#timer");
   var board = $("#board");
@@ -1148,6 +1212,18 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
     },
     onAnswer(transcript) {
       if (screen !== "play" || inputMode !== "voice" || document.hidden || leaveDialog.open) return;
+      if (continuousVoice.checked) {
+        const completed = recordVoiceBatch(round, transcript);
+        if (completed) {
+          startClock();
+          if (round.index === round.board.questions.length) finishRound();
+          else {
+            renderQuestion();
+            setFeedback(`${completed}\u3082\u3093 \u307E\u3068\u3081\u3066\u305B\u3044\u304B\u3044\uFF01`, "ok");
+          }
+          return;
+        }
+      }
       const answer = parseNumber(transcript);
       if (answer === null) {
         const heard = transcript.trim().slice(0, 26);
@@ -1398,7 +1474,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
     if (speech.active) speech.stop();
     else speech.start();
   });
-  $("#continuous-voice").addEventListener("change", (event) => speech.setContinuous(event.target.checked));
+  continuousVoice.addEventListener("change", () => speech.setContinuous(continuousVoice.checked));
   $("#pass-button").addEventListener("click", () => submitAnswer(null));
   $("#review-button").addEventListener("click", () => {
     beginRound({ operation: lastResult.record.operation, questions: lastResult.review }, lastResult.input, true);

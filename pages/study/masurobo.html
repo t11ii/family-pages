@@ -156,6 +156,8 @@ progress::-moz-progress-bar { background: var(--mint); border-radius: 20px; }
 .mic-button[data-state="listening"] { color: #183f3e; background: var(--mint); box-shadow: 0 0 0 8px #8cf1ce2c; }
 .mic-button[data-state="processing"] { color: var(--yellow); }
 #mic-status { color: var(--muted); font-size: 13px; line-height: 1.45; min-height: 20px; }
+.voice-option { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; color: var(--muted); font-size: 13px; cursor: pointer; }
+.voice-option input { width: 17px; height: 17px; margin: 0; accent-color: var(--mint); }
 .keypad-panel { width: min(100%, 325px); margin: 0 auto; }
 .keypad-value { display: block; min-height: 42px; background: #10172c; color: var(--mint); font-size: 24px; font-weight: 850; border: 1px solid var(--line); border-radius: 10px; padding: 3px 8px; margin-bottom: 8px; }
 .keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
@@ -380,6 +382,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
           <div id="voice-panel" class="voice-panel" hidden>
             <button type="button" id="mic-button" class="mic-button" aria-label="マイクをオン"><span class="mic-icon big" aria-hidden="true"></span></button>
             <p id="mic-status" role="status"></p>
+            <label class="voice-option"><input type="checkbox" id="continuous-voice" checked>続けて聞く</label>
           </div>
           <div id="keypad-panel" class="keypad-panel" hidden>
             <output id="keypad-value" class="keypad-value" aria-label="入力した数字"></output>
@@ -859,7 +862,12 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
 
   // speech.mjs
   var Recognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
+  var android = /Android/i.test(window.navigator?.userAgent ?? "");
   var speechAvailable = Boolean(Recognition && window.isSecureContext && location.protocol !== "file:");
+  var rapidRepeatWindow = 160;
+  function couldBeNumberPrefix(number) {
+    return number > 0 && (number < 10 || number % 10 === 0);
+  }
   var errorMessages = {
     "not-allowed": "\u30DE\u30A4\u30AF\u304C\u4F7F\u3048\u306A\u3044\u3088\u3002Chrome\u306E\u30DE\u30A4\u30AF\u8A2D\u5B9A\u3092\u78BA\u8A8D\u3059\u308B\u304B\u3001\u30C6\u30F3\u30AD\u30FC\u3067\u3064\u3065\u3051\u3088\u3046\u3002",
     "service-not-allowed": "\u97F3\u58F0\u8A8D\u8B58\u304C\u4F7F\u3048\u306A\u3044\u3088\u3002\u30C6\u30F3\u30AD\u30FC\u3067\u3064\u3065\u3051\u3089\u308C\u308B\u3088\u3002",
@@ -869,12 +877,15 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
   };
   function createSpeech({ expectedAnswer, onState, onAnswer }) {
     let wanted = false;
+    let continuous = true;
+    let restarting = false;
     let current;
     let retryTimer;
     let interimTimer;
     let misses = 0;
     function stop(message = "\u30DE\u30A4\u30AF\u3092\u62BC\u3059\u3068\u3001\u58F0\u3067\u7B54\u3048\u3089\u308C\u308B\u3088\u3002") {
       wanted = false;
+      restarting = false;
       clearTimeout(retryTimer);
       clearTimeout(interimTimer);
       const incoming = current;
@@ -882,30 +893,69 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
       incoming?.abort();
       onState("idle", message);
     }
+    function restart() {
+      if (!current || restarting) return;
+      restarting = true;
+      clearTimeout(interimTimer);
+      current.abort();
+    }
     function listen() {
       if (!wanted || current) return;
+      const keepListening = continuous;
       const session = new Recognition();
       current = session;
       session.lang = "ja-JP";
-      session.continuous = false;
-      session.interimResults = true;
+      session.continuous = keepListening;
+      session.interimResults = !keepListening || android;
       session.maxAlternatives = 1;
       let heard = false;
+      let nextFinalIndex = 0;
+      let pending;
+      let lastNumber;
+      let lastDelivery;
       let speechEnded = false;
       let interim = "";
       let acceptedInterim = false;
       function deliver(transcript) {
         clearTimeout(interimTimer);
+        pending = void 0;
         heard = true;
         misses = 0;
         onAnswer(transcript);
+      }
+      function deliverContinuous(transcript) {
+        lastNumber = parseNumber(transcript);
+        lastDelivery = Date.now();
+        deliver(transcript);
+      }
+      function receiveContinuous(event) {
+        const transcripts = [];
+        for (let index = Math.max(nextFinalIndex, event.resultIndex); index < event.results.length; index += 1) {
+          const result = event.results[index];
+          if (!result?.isFinal) break;
+          transcripts.push(result[0].transcript);
+          nextFinalIndex = index + 1;
+        }
+        if (!transcripts.length) return;
+        const transcript = transcripts.join(" / ");
+        const answer = parseNumber(transcript);
+        const repeated = answer !== null && answer === lastNumber;
+        if (repeated && Date.now() - lastDelivery < rapidRepeatWindow) return;
+        if (android && (repeated || couldBeNumberPrefix(answer))) {
+          pending = { transcript, repeated };
+          clearTimeout(interimTimer);
+          interimTimer = setTimeout(() => {
+            if (current === session && !restarting) deliverContinuous(transcript);
+          }, rapidRepeatWindow);
+        } else {
+          deliverContinuous(transcript);
+        }
       }
       function checkInterim() {
         clearTimeout(interimTimer);
         if (!speechEnded || !interim) return;
         const answer = parseNumber(interim);
-        const couldBePrefix = answer > 0 && (answer < 10 || answer % 10 === 0);
-        if (answer === null || couldBePrefix || answer !== expectedAnswer()) return;
+        if (answer === null || couldBeNumberPrefix(answer) || answer !== expectedAnswer()) return;
         interimTimer = setTimeout(() => {
           if (current !== session || heard) return;
           acceptedInterim = true;
@@ -914,22 +964,29 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
         }, 80);
       }
       session.onaudiostart = () => {
-        if (current === session) onState("listening", "\u304D\u3044\u3066\u308B\u3088\u3002\u6570\u5B57\u3092\u8A00\u3063\u3066\u306D\u3002");
+        if (current === session && !restarting) {
+          onState("listening", keepListening ? "\u304D\u3044\u3066\u308B\u3088\u3002\u3064\u304E\u306E\u554F\u984C\u3082\u305D\u306E\u307E\u307E\u7B54\u3048\u3066\u306D\u3002" : "\u304D\u3044\u3066\u308B\u3088\u3002\u6570\u5B57\u3092\u8A00\u3063\u3066\u306D\u3002");
+        }
       };
       session.onspeechstart = () => {
-        if (current !== session || heard) return;
+        if (current !== session || restarting || keepListening || heard) return;
         speechEnded = false;
         interim = "";
         clearTimeout(interimTimer);
       };
       session.onspeechend = () => {
-        if (current !== session || heard) return;
+        if (current !== session || restarting || keepListening || heard) return;
         speechEnded = true;
         onState("processing", "\u6570\u5B57\u3092\u304D\u304D\u3068\u3063\u3066\u3044\u308B\u3088\u2026");
         checkInterim();
       };
       session.onresult = (event) => {
-        if (current !== session || heard) return;
+        if (current !== session || restarting) return;
+        if (keepListening) {
+          receiveContinuous(event);
+          return;
+        }
+        if (heard) return;
         const result = event.results[event.resultIndex];
         if (result?.isFinal) {
           deliver(result[0].transcript);
@@ -940,13 +997,20 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
         checkInterim();
       };
       session.onerror = ({ error }) => {
-        if (current !== session || error === "no-speech" || acceptedInterim && error === "aborted") return;
+        if (current !== session || error === "no-speech" || (restarting || acceptedInterim) && error === "aborted") return;
         stop(errorMessages[error] ?? "\u805E\u304D\u53D6\u308A\u304C\u6B62\u307E\u3063\u305F\u3088\u3002\u30DE\u30A4\u30AF\u3092\u62BC\u3059\u3068\u3082\u3046\u4E00\u5EA6\u305F\u3081\u305B\u308B\u3088\u3002");
       };
       session.onend = () => {
         if (current !== session) return;
         clearTimeout(interimTimer);
         current = void 0;
+        if (restarting) {
+          restarting = false;
+          retryTimer = setTimeout(listen, 0);
+          return;
+        }
+        if (pending && !pending.repeated) deliverContinuous(pending.transcript);
+        if (!wanted) return;
         if (!heard) misses += 1;
         if (misses >= 3) {
           stop("\u58F0\u304C\u805E\u3053\u3048\u306A\u304B\u3063\u305F\u3088\u3002\u30DE\u30A4\u30AF\u3092\u62BC\u3059\u3068\u3082\u3046\u4E00\u5EA6\u305F\u3081\u305B\u308B\u3088\u3002");
@@ -970,6 +1034,12 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
         listen();
       },
       stop,
+      restart,
+      setContinuous(value) {
+        if (continuous === value) return;
+        continuous = value;
+        restart();
+      },
       get active() {
         return wanted;
       }
@@ -1262,10 +1332,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
     if (outcome === "correct") setFeedback("\u305B\u3044\u304B\u3044\uFF01", "ok");
     if (outcome === "pass") {
       setFeedback(`\u3055\u3063\u304D\u306E\u7B54\u3048\u306F ${question.answer} \u3060\u3088\u3002`, "retry");
-      if (inputMode === "voice" && speech.active) {
-        speech.stop();
-        speech.start();
-      }
+      if (inputMode === "voice") speech.restart();
     }
   }
   function keypadKey(key) {
@@ -1331,6 +1398,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
     if (speech.active) speech.stop();
     else speech.start();
   });
+  $("#continuous-voice").addEventListener("change", (event) => speech.setContinuous(event.target.checked));
   $("#pass-button").addEventListener("click", () => submitAnswer(null));
   $("#review-button").addEventListener("click", () => {
     beginRound({ operation: lastResult.record.operation, questions: lastResult.review }, lastResult.input, true);

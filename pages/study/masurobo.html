@@ -867,14 +867,16 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
     "language-not-supported": "\u65E5\u672C\u8A9E\u306E\u97F3\u58F0\u8A8D\u8B58\u304C\u4F7F\u3048\u306A\u3044\u3088\u3002\u30C6\u30F3\u30AD\u30FC\u3067\u3064\u3065\u3051\u3088\u3046\u3002",
     network: "\u97F3\u58F0\u8A8D\u8B58\u306B\u3064\u306A\u304C\u3089\u306A\u304B\u3063\u305F\u3088\u3002\u3082\u3046\u4E00\u5EA6\u305F\u3081\u3059\u304B\u3001\u30C6\u30F3\u30AD\u30FC\u3067\u3064\u3065\u3051\u3088\u3046\u3002"
   };
-  function createSpeech({ onState, onAnswer }) {
+  function createSpeech({ expectedAnswer, onState, onAnswer }) {
     let wanted = false;
     let current;
     let retryTimer;
+    let interimTimer;
     let misses = 0;
     function stop(message = "\u30DE\u30A4\u30AF\u3092\u62BC\u3059\u3068\u3001\u58F0\u3067\u7B54\u3048\u3089\u308C\u308B\u3088\u3002") {
       wanted = false;
       clearTimeout(retryTimer);
+      clearTimeout(interimTimer);
       const incoming = current;
       current = void 0;
       incoming?.abort();
@@ -886,29 +888,64 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
       current = session;
       session.lang = "ja-JP";
       session.continuous = false;
-      session.interimResults = false;
+      session.interimResults = true;
       session.maxAlternatives = 1;
       let heard = false;
+      let speechEnded = false;
+      let interim = "";
+      let acceptedInterim = false;
+      function deliver(transcript) {
+        clearTimeout(interimTimer);
+        heard = true;
+        misses = 0;
+        onAnswer(transcript);
+      }
+      function checkInterim() {
+        clearTimeout(interimTimer);
+        if (!speechEnded || !interim) return;
+        const answer = parseNumber(interim);
+        const couldBePrefix = answer > 0 && (answer < 10 || answer % 10 === 0);
+        if (answer === null || couldBePrefix || answer !== expectedAnswer()) return;
+        interimTimer = setTimeout(() => {
+          if (current !== session || heard) return;
+          acceptedInterim = true;
+          deliver(interim);
+          if (current === session) session.abort();
+        }, 80);
+      }
       session.onaudiostart = () => {
         if (current === session) onState("listening", "\u304D\u3044\u3066\u308B\u3088\u3002\u6570\u5B57\u3092\u8A00\u3063\u3066\u306D\u3002");
       };
+      session.onspeechstart = () => {
+        if (current !== session || heard) return;
+        speechEnded = false;
+        interim = "";
+        clearTimeout(interimTimer);
+      };
       session.onspeechend = () => {
-        if (current === session) onState("processing", "\u6570\u5B57\u3092\u304D\u304D\u3068\u3063\u3066\u3044\u308B\u3088\u2026");
+        if (current !== session || heard) return;
+        speechEnded = true;
+        onState("processing", "\u6570\u5B57\u3092\u304D\u304D\u3068\u3063\u3066\u3044\u308B\u3088\u2026");
+        checkInterim();
       };
       session.onresult = (event) => {
         if (current !== session || heard) return;
         const result = event.results[event.resultIndex];
-        if (!result?.isFinal) return;
-        heard = true;
-        misses = 0;
-        onAnswer(result[0].transcript);
+        if (result?.isFinal) {
+          deliver(result[0].transcript);
+          return;
+        }
+        if (event.results.length === 1) interim = result?.[0]?.transcript ?? "";
+        else interim = "";
+        checkInterim();
       };
       session.onerror = ({ error }) => {
-        if (current !== session || error === "no-speech") return;
+        if (current !== session || error === "no-speech" || acceptedInterim && error === "aborted") return;
         stop(errorMessages[error] ?? "\u805E\u304D\u53D6\u308A\u304C\u6B62\u307E\u3063\u305F\u3088\u3002\u30DE\u30A4\u30AF\u3092\u62BC\u3059\u3068\u3082\u3046\u4E00\u5EA6\u305F\u3081\u305B\u308B\u3088\u3002");
       };
       session.onend = () => {
         if (current !== session) return;
+        clearTimeout(interimTimer);
         current = void 0;
         if (!heard) misses += 1;
         if (misses >= 3) {
@@ -916,7 +953,7 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
           return;
         }
         onState("starting", "\u30DE\u30A4\u30AF\u3092\u3058\u3085\u3093\u3073\u4E2D\u2026");
-        retryTimer = setTimeout(listen, 180);
+        retryTimer = setTimeout(listen, heard ? 0 : 180);
       };
       onState("starting", "\u30DE\u30A4\u30AF\u3092\u3058\u3085\u3093\u3073\u4E2D\u2026");
       try {
@@ -1030,6 +1067,9 @@ legend { padding: 0 0 8px; color: var(--muted); font-size: 13px; font-weight: 80
     feedback.className = `answer-feedback ${tone}`;
   }
   var speech = createSpeech({
+    expectedAnswer() {
+      return round?.board.questions[round.index]?.answer;
+    },
     onState(state, message) {
       micButton.dataset.state = state;
       micButton.setAttribute("aria-label", state === "idle" ? "\u30DE\u30A4\u30AF\u3092\u30AA\u30F3" : "\u30DE\u30A4\u30AF\u3092\u30AA\u30D5");
